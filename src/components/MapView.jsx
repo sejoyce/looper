@@ -38,12 +38,32 @@ export default function MapView({ start, renderSegments, directionArrows }) {
       // style. Free to use without an API key, unlike CARTO's basemaps.
       attribution: 'Tiles &copy; Esri &mdash; Esri, DeLorme, NAVTEQ &copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
       maxZoom: 16,
+      keepBuffer: 4, // keep extra tiles around the view so panning doesn't show gray
+      updateWhenIdle: false,
     }).addTo(map)
 
     layerGroupRef.current = L.layerGroup().addTo(map)
     mapRef.current = map
 
+    // Leaflet measures its container once at startup. If the layout hasn't
+    // settled yet (fonts/CSS loading, sidebar sizing, mobile toolbars), it
+    // only loads tiles for a smaller area and leaves gray boxes. Re-measure
+    // whenever the container changes size and once the page finishes loading.
+    const refresh = () => map.invalidateSize()
+    let observer = null
+    if (typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(refresh)
+      observer.observe(containerRef.current)
+    }
+    window.addEventListener('load', refresh)
+    window.addEventListener('resize', refresh)
+    const settleTimers = [setTimeout(refresh, 100), setTimeout(refresh, 600)]
+
     return () => {
+      if (observer) observer.disconnect()
+      window.removeEventListener('load', refresh)
+      window.removeEventListener('resize', refresh)
+      settleTimers.forEach(clearTimeout)
       map.remove()
       mapRef.current = null
     }
