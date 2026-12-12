@@ -31,16 +31,32 @@ export default function MapView({ start, renderSegments, directionArrows }) {
       zoomControl: true,
     }).setView([39.9526, -75.1652], 13)
 
-    L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Base/MapServer/tile/{z}/{y}/{x}', {
+    const tiles = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Base/MapServer/tile/{z}/{y}/{x}', {
       // A muted, mostly-monochrome basemap (Esri Light Gray Canvas) so the
       // route itself is the most visually prominent thing on the map,
       // instead of competing with a busy, colorful default street-map
       // style. Free to use without an API key, unlike CARTO's basemaps.
       attribution: 'Tiles &copy; Esri &mdash; Esri, DeLorme, NAVTEQ &copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
       maxZoom: 16,
-      keepBuffer: 4, // keep extra tiles around the view so panning doesn't show gray
+      keepBuffer: 2,
+      maxNativeZoom: 16,
       updateWhenIdle: false,
     }).addTo(map)
+
+    // The free tile server occasionally drops or times out individual tile
+    // requests, which Leaflet leaves as permanent gray boxes (zooming
+    // requests a different set, which is why zooming out "fixes" it).
+    // Retry failed tiles a few times with a growing delay.
+    tiles.on('tileerror', (e) => {
+      const tile = e.tile
+      const tries = (tile._retries || 0) + 1
+      if (tries > 4) return
+      tile._retries = tries
+      const src = tile.src.split('?r=')[0]
+      setTimeout(() => {
+        if (tile.isConnected) tile.src = src + '?r=' + tries
+      }, 400 * tries)
+    })
 
     layerGroupRef.current = L.layerGroup().addTo(map)
     mapRef.current = map
@@ -72,7 +88,7 @@ export default function MapView({ start, renderSegments, directionArrows }) {
   // Recenter on the geocoded start point
   useEffect(() => {
     if (!mapRef.current || !start) return
-    mapRef.current.setView([start.lat, start.lon], 15)
+    mapRef.current.setView([start.lat, start.lon], 15, { animate: false })
   }, [start])
 
   // Draw / redraw the route
@@ -102,7 +118,7 @@ export default function MapView({ start, renderSegments, directionArrows }) {
         bounds.push(...seg.points)
       }
       if (bounds.length > 0) {
-        map.fitBounds(bounds, { padding: [32, 32] })
+        map.fitBounds(bounds, { padding: [32, 32], animate: false })
       }
     }
 
