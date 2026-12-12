@@ -536,3 +536,51 @@ input[type='text']:focus, input[type='number']:focus {
   font-size: 0.75rem;
   color: #5b7385;
 }
+
+/* While streets are being traced, let the map show through. */
+.map-loading-overlay.is-tracing {
+  background: transparent;
+  backdrop-filter: none;
+  justify-content: flex-end;
+  padding-bottom: 1.5rem;
+}
+.map-loading-overlay.is-tracing .map-loading-text {
+  background: rgba(255, 255, 255, 0.92);
+  padding: 0.4rem 0.9rem;
+  border-radius: 999px;
+  box-shadow: 0 1px 6px rgba(0, 0, 0, 0.15);
+}
+.map-loading-overlay.is-tracing .map-loading-spinner {
+  width: 24px;
+  height: 24px;
+  border-width: 3px;
+}
+
+/* Expanding rings from the address while street data downloads. */
+.map-radar {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 0;
+  height: 0;
+}
+.map-radar span {
+  position: absolute;
+  left: -110px;
+  top: -110px;
+  width: 220px;
+  height: 220px;
+  border-radius: 50%;
+  border: 2px solid var(--forest);
+  opacity: 0;
+  animation: map-radar 2.4s ease-out infinite;
+}
+.map-radar span:nth-child(2) { animation-delay: 0.8s; }
+.map-radar span:nth-child(3) { animation-delay: 1.6s; }
+@keyframes map-radar {
+  0% { transform: scale(0.1); opacity: 0.7; }
+  100% { transform: scale(1.6); opacity: 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .map-radar span { animation: none; opacity: 0.25; transform: scale(0.8); }
+}

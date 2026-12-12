@@ -1,3 +1,5 @@
+import { readCachedStreets, writeCachedStreets, cacheKey } from './streetCache.js'
+
 // All calls here run in the user's browser at request time (no server
 // involved), which is what lets this app live as a static site on GitHub
 // Pages. Both Nominatim and Overpass are free public OSM services and ask
@@ -5,11 +7,13 @@
 
 const NOMINATIM_URL = 'https://nominatim.openstreetmap.org/search'
 
-// Public Overpass endpoints, tried in order in case one is overloaded.
+// Public Overpass endpoints, all queried at once; the first good answer wins.
 const OVERPASS_ENDPOINTS = [
   'https://overpass-api.de/api/interpreter',
   'https://overpass.kumi.systems/api/interpreter',
+  'https://overpass.private.coffee/api/interpreter',
 ]
+const REQUEST_TIMEOUT_MS = 25000
 
 export async function geocodeAddress(address) {
   const url = `${NOMINATIM_URL}?format=json&limit=5&addressdetails=1&q=${encodeURIComponent(address)}`
@@ -67,28 +71,71 @@ function buildOverpassQuery(lat, lon, radiusMeters) {
       way["highway"~"^(${highwayFilter})$"]["area"!~"yes"](around:${Math.round(radiusMeters)},${lat},${lon});
     );
     (._;>;);
-    out body;
+    out body qt;
   `.trim()
 }
 
-export async function fetchStreetGraph(lat, lon, radiusMeters) {
-  const query = buildOverpassQuery(lat, lon, radiusMeters)
-  let lastError
-  for (const endpoint of OVERPASS_ENDPOINTS) {
-    try {
-      const res = await fetch(endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: `data=${encodeURIComponent(query)}`,
-      })
-      if (!res.ok) throw new Error(`Overpass returned ${res.status}`)
-      const data = await res.json()
-      return data
-    } catch (err) {
-      lastError = err
-    }
+async function queryEndpoint(endpoint, query, signal) {
+  const timeoutCtl = new AbortController()
+  const timer = setTimeout(() => timeoutCtl.abort(), REQUEST_TIMEOUT_MS)
+  const onAbort = () => timeoutCtl.abort()
+  signal.addEventListener('abort', onAbort)
+  try {
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: `data=${encodeURIComponent(query)}`,
+      signal: timeoutCtl.signal,
+    })
+    if (!res.ok) throw new Error(`Overpass returned ${res.status}`)
+    return await res.json()
+  } finally {
+    clearTimeout(timer)
+    signal.removeEventListener('abort', onAbort)
   }
-  throw new Error(
-    `Couldn't fetch street data (${lastError?.message ?? 'unknown error'}). The map data service may be busy - try again in a moment.`
-  )
+}
+
+// Requests already underway, so a background prefetch and the real request
+// for the same area share one download.
+const inflight = new Map()
+
+export function fetchStreetGraph(lat, lon, radiusMeters) {
+  const key = `${cacheKey(lat, lon)}@${Math.round(radiusMeters / 100)}`
+  if (inflight.has(key)) return inflight.get(key)
+  const p = doFetchStreetGraph(lat, lon, radiusMeters).finally(() => inflight.delete(key))
+  inflight.set(key, p)
+  return p
+}
+
+async function doFetchStreetGraph(lat, lon, radiusMeters) {
+  const t0 = performance.now()
+  const cached = await readCachedStreets(lat, lon, radiusMeters)
+  if (cached) {
+    console.info(`[Looper] street data from cache in ${Math.round(performance.now() - t0)} ms`)
+    return cached
+  }
+
+  // Race every mirror: a slow or overloaded server no longer holds up the
+  // request, and the losers are cancelled once one succeeds.
+  const query = buildOverpassQuery(lat, lon, radiusMeters)
+  const controller = new AbortController()
+  try {
+    const data = await Promise.any(
+      OVERPASS_ENDPOINTS.map((ep) =>
+        queryEndpoint(ep, query, controller.signal).then((d) => {
+          if (!d || !Array.isArray(d.elements)) throw new Error('Empty Overpass response')
+          console.info(`[Looper] street data from ${new URL(ep).host} in ${Math.round(performance.now() - t0)} ms`)
+          return d
+        })
+      )
+    )
+    controller.abort()
+    writeCachedStreets(lat, lon, radiusMeters, data)
+    return data
+  } catch (err) {
+    const first = err?.errors?.[0]
+    throw new Error(
+      `Couldn't fetch street data (${first?.message ?? err?.message ?? 'unknown error'}). The map data service may be busy - try again in a moment.`
+    )
+  }
 }

@@ -19,7 +19,7 @@ L.Icon.Default.mergeOptions({
 const TRAIL_COLOR = '#009E73' // bluish green
 const STREET_COLOR = '#0072B2' // blue
 
-export default function MapView({ start, renderSegments, directionArrows }) {
+export default function MapView({ start, renderSegments, directionArrows, trace, traceMs = 1600 }) {
   const mapRef = useRef(null)
   const containerRef = useRef(null)
   const layerGroupRef = useRef(null)
@@ -84,6 +84,44 @@ export default function MapView({ start, renderSegments, directionArrows }) {
       mapRef.current = null
     }
   }, [])
+
+  // "Streets coming in" animation: draw the street network outward from the
+  // start in batches, one animation frame at a time, until the duration ends.
+  useEffect(() => {
+    const map = mapRef.current
+    if (!map || !trace || trace.length === 0) return
+    const group = L.layerGroup().addTo(map)
+    const renderer = L.canvas({ padding: 0.1 })
+    const bounds = L.latLngBounds(trace.flatMap((l) => l.pts))
+    if (bounds.isValid()) map.fitBounds(bounds, { padding: [24, 24], animate: false })
+
+    let drawn = 0
+    let raf = 0
+    const t0 = performance.now()
+    const step = () => {
+      const progress = Math.min(1, (performance.now() - t0) / Math.max(300, traceMs * 0.85))
+      const target = Math.ceil(progress * trace.length)
+      for (; drawn < target; drawn++) {
+        const line = trace[drawn]
+        L.polyline(line.pts, {
+          renderer,
+          color: line.isTrail ? '#009E73' : '#0072B2',
+          weight: line.isTrail ? 3 : 2,
+          opacity: 0.6,
+          interactive: false,
+        }).addTo(group)
+      }
+      if (progress < 1) raf = requestAnimationFrame(step)
+    }
+    raf = requestAnimationFrame(step)
+
+    // The traced streets stay visible while the route is computed, and are
+    // removed as soon as `trace` is cleared (route displayed or error).
+    return () => {
+      cancelAnimationFrame(raf)
+      map.removeLayer(group)
+    }
+  }, [trace, traceMs])
 
   // Recenter on the geocoded start point
   useEffect(() => {

@@ -93,3 +93,8 @@ can always be submitted directly.
 Suggestions only include results with a house number, picking one uses its exact
 coordinates (no second geocode), and a typed address with a number is rejected
 if the geocoder can only match the street rather than that number.
+
+## Street-data speed
+Overpass mirrors are queried in parallel (first good answer wins), responses are cached
+in IndexedDB for 7 days, street data is prefetched once a suggested address and distance
+are entered, and timings are logged to the browser console (`[Looper] ...`).
