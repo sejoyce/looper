@@ -1,4 +1,4 @@
-import { useState, useRef, useCallback, useEffect } from 'react'
+import { useState, useRef, useCallback } from 'react'
 import RouteForm from './components/RouteForm'
 import RouteStats from './components/RouteStats'
 import MapView from './components/MapView'
@@ -29,7 +29,10 @@ const STAGE_MESSAGES = {
   [STAGES.PLOTTING]: 'Testing routes for the best loop…',
 }
 
-const TRACE_MS = 1600
+// How long the street-tracing animation plays: longer when the person has
+// just waited a while for the download, shorter when data came back quickly.
+const TRACE_MS_QUICK = 1600
+const TRACE_MS_SLOW = 3200
 const METERS_PER_FOOT = 0.3048
 const MAX_HISTORY = 8
 
@@ -77,6 +80,7 @@ async function pickBestCandidateWithElevation(graph, startNodeId, targetMeters, 
 export default function App() {
   const [address, setAddress] = useState('')
   const [miles, setMiles] = useState('')
+  const [traceMs, setTraceMs] = useState(TRACE_MS_QUICK)
   const [trace, setTrace] = useState(null) // streets being traced on the map while loading
   const [minElevation, setMinElevation] = useState('')
   const [maxElevation, setMaxElevation] = useState('')
@@ -99,8 +103,7 @@ export default function App() {
   const seedRef = useRef(0)
   const historyIdRef = useRef(0)
   const selectedLocationRef = useRef(null) // suggestion the user picked: {label, lat, lon}
-  const lastGeneratedRef = useRef(null)
-  const prefetchTimerRef = useRef(null) // { address, miles, minFt, maxFt }
+  const lastGeneratedRef = useRef(null) // { address, miles, minFt, maxFt }
 
   const loading = [STAGES.GEOCODING, STAGES.FETCHING, STAGES.TRACING, STAGES.PLOTTING].includes(stage)
   const hasRoute = !!summary
@@ -248,6 +251,8 @@ export default function App() {
       // Give the person something to watch: draw the streets we just
       // received, rippling outward from the address, while the remaining
       // setup runs and for a moment afterwards.
+      const traceDuration = tBuild - tFetch > 4000 ? TRACE_MS_SLOW : TRACE_MS_QUICK
+      setTraceMs(traceDuration)
       const traceStarted = performance.now()
       setTrace(computeTraceLines(graph, location.lat, location.lon))
       setStage(STAGES.TRACING)
@@ -260,7 +265,7 @@ export default function App() {
       graph.startNodeId = startNodeId
       analyzeDeadEnds(graph)
 
-      const remaining = TRACE_MS - (performance.now() - traceStarted)
+      const remaining = traceDuration - (performance.now() - traceStarted)
       if (remaining > 0) await new Promise((r) => setTimeout(r, remaining))
 
       graphRef.current = graph
@@ -334,21 +339,6 @@ export default function App() {
   // fresh search. This is also what lets the button's own label ("Find my
   // loop" vs "Try a different loop") stay in sync with what will actually
   // happen when it's clicked.
-  // Head start: once a suggested address is picked and a distance is typed,
-  // begin downloading street data in the background so it's (nearly) ready
-  // by the time "Find my loop" is clicked. The real request reuses the same
-  // download, and the result is cached for next time.
-  useEffect(() => {
-    clearTimeout(prefetchTimerRef.current)
-    const picked = selectedLocationRef.current
-    const m = parseFloat(miles)
-    if (!picked || picked.label !== address || !m || m <= 0) return
-    prefetchTimerRef.current = setTimeout(() => {
-      fetchStreetGraph(picked.lat, picked.lon, radiusForTargetMiles(m)).catch(() => {})
-    }, 1500)
-    return () => clearTimeout(prefetchTimerRef.current)
-  }, [address, miles])
-
   async function handleGenerate() {
     const elevationPrefs = currentElevationPrefs()
     if (hasRoute && graphRef.current && sameAsLastGenerated(elevationPrefs)) {
@@ -456,7 +446,7 @@ export default function App() {
         </aside>
 
         <main className="map-pane">
-          <MapView start={start} renderSegments={renderSegments} directionArrows={directionArrows} trace={trace} traceMs={TRACE_MS} />
+          <MapView start={start} renderSegments={renderSegments} directionArrows={directionArrows} trace={trace} traceMs={traceMs} />
           {loading && (
             <div className={`map-loading-overlay${trace ? ' is-tracing' : ''}`}>
               <div className="map-loading-spinner" aria-hidden="true" />
