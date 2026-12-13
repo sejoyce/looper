@@ -10,10 +10,23 @@ const NOMINATIM_URL = 'https://nominatim.openstreetmap.org/search'
 // Public Overpass endpoints, all queried at once; the first good answer wins.
 const OVERPASS_ENDPOINTS = [
   'https://overpass-api.de/api/interpreter',
-  'https://overpass.kumi.systems/api/interpreter',
+  'https://lz4.overpass-api.de/api/interpreter', // official sibling servers
+  'https://z.overpass-api.de/api/interpreter',
   'https://overpass.private.coffee/api/interpreter',
+  'https://overpass.kumi.systems/api/interpreter',
 ]
-const REQUEST_TIMEOUT_MS = 25000
+const REQUEST_TIMEOUT_MS = 35000
+
+// A mirror that answered with a server-side error (broken database, "open64:
+// No such file", overloaded) is skipped for a few minutes instead of being
+// retried with every request.
+const UNHEALTHY_MS = 5 * 60 * 1000
+const unhealthyUntil = new Map()
+function healthyEndpoints() {
+  const now = Date.now()
+  const ok = OVERPASS_ENDPOINTS.filter((ep) => (unhealthyUntil.get(ep) || 0) < now)
+  return ok.length ? ok : OVERPASS_ENDPOINTS
+}
 
 export async function geocodeAddress(address) {
   const url = `${NOMINATIM_URL}?format=json&limit=5&addressdetails=1&q=${encodeURIComponent(address)}`
@@ -131,7 +144,8 @@ function mergeElements(parts) {
 
 async function queryEndpoint(endpoint, query, signal) {
   const timeoutCtl = new AbortController()
-  const timer = setTimeout(() => timeoutCtl.abort(), REQUEST_TIMEOUT_MS)
+  let timedOut = false
+  const timer = setTimeout(() => { timedOut = true; timeoutCtl.abort() }, REQUEST_TIMEOUT_MS)
   const onAbort = () => timeoutCtl.abort()
   signal.addEventListener('abort', onAbort)
   try {
@@ -150,6 +164,9 @@ async function queryEndpoint(endpoint, query, signal) {
       throw new Error(`server said: ${remark.slice(0, 160)}`)
     }
     return JSON.parse(text)
+  } catch (err) {
+    if (timedOut) throw new Error(`no response within ${REQUEST_TIMEOUT_MS / 1000} s`)
+    throw err
   } finally {
     clearTimeout(timer)
     signal.removeEventListener('abort', onAbort)
@@ -189,6 +206,7 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms))
 const HEDGE_DELAY_MS = 6000
 
 async function hedgedPass(query, t0) {
+  const endpoints = healthyEndpoints()
   const controller = new AbortController()
   const attempts = []
   let failures = 0
@@ -197,8 +215,8 @@ async function hedgedPass(query, t0) {
     let launched = 0
     let timer = null
     const launchNext = () => {
-      if (launched >= OVERPASS_ENDPOINTS.length) return
-      const ep = OVERPASS_ENDPOINTS[launched++]
+      if (launched >= endpoints.length) return
+      const ep = endpoints[launched++]
       attempts.push(ep)
       queryEndpoint(ep, query, controller.signal)
         .then((d) => {
@@ -212,8 +230,9 @@ async function hedgedPass(query, t0) {
           if (controller.signal.aborted) return
           lastError = err
           console.warn(`[Looper] ${new URL(ep).host} failed: ${err.message}`)
+          unhealthyUntil.set(ep, Date.now() + UNHEALTHY_MS)
           failures++
-          if (failures >= OVERPASS_ENDPOINTS.length) {
+          if (failures >= endpoints.length) {
             reject(lastError)
           } else {
             clearTimeout(timer)
@@ -224,7 +243,7 @@ async function hedgedPass(query, t0) {
     }
     const scheduleHedge = () => {
       clearTimeout(timer)
-      if (launched < OVERPASS_ENDPOINTS.length) timer = setTimeout(() => { launchNext(); scheduleHedge() }, HEDGE_DELAY_MS)
+      if (launched < endpoints.length) timer = setTimeout(() => { launchNext(); scheduleHedge() }, HEDGE_DELAY_MS)
     }
     launchNext()
     scheduleHedge()
