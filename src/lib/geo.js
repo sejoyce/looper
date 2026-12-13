@@ -88,7 +88,12 @@ export function milesToMeters(mi) {
 // to find trails / avoid dead ends.
 export function radiusForTargetMiles(miles) {
   const meters = milesToMeters(miles)
-  const radius = meters * 0.62
+  // A closed loop of length L can never reach a point farther than L/2 (as the
+  // crow flies) from its start - it has to get there and come back. So street
+  // data beyond L/2 can never be part of a loop. 0.52 keeps a small margin for
+  // the start snapping to the nearest street. (This used to be 0.62, which
+  // downloaded ~40% more area than any loop could use.)
+  const radius = meters * 0.52
   // Cap raised to ~10 miles so longer target distances (8mi+) actually have
   // enough street network queried to find or build a loop that long.
   return Math.min(Math.max(radius, 900), 16000)

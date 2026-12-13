@@ -32,7 +32,7 @@ Everything runs client-side in the browser (geocoding + street data + route sear
 
 ### How far out does it look?
 
-The Overpass query radius (how much street/trail data gets fetched around your address in the first place) is `target distance × 1609.34 × 0.62` meters, clamped between roughly 0.56mi and 10mi (`radiusForTargetMiles` in `src/lib/geo.js`). For an 8-mile request that's about a 5-mile radius — generally enough to include a trail a mile or two out. If that radius genuinely doesn't reach a trail you know is nearby, raising the `0.62` multiplier or the upper clamp is the direct fix. But radius alone doesn't guarantee a distant trail gets *used* - see trail-seeking above, which is what actually decides whether the search reaches for it.
+The Overpass query radius (how much street/trail data gets fetched around your address) is `target distance × 1609.34 × 0.52` meters, clamped between 900 m and 16 km (`radiusForTargetMiles` in `src/lib/geo.js`). That is just over the geometric limit: a closed loop of length L can never get more than L/2 (straight-line) from its start, so data farther out can never be part of a loop. Trail-seeking (above) decides whether the search actually reaches for a trail within that range.
 
 ### Tuning the algorithm
 
