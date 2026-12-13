@@ -1,44 +1,100 @@
-// Open-Elevation is a free, public, keyless elevation API (backed by SRTM
-// data). We only ever fetch elevation for the points of an already-chosen
-// route (not the whole street graph), which keeps requests small and fast.
-const ELEVATION_ENDPOINT = 'https://api.open-elevation.com/api/v1/lookup'
-const CHUNK_SIZE = 120
+// Elevation comes from Open-Meteo's free elevation API (up to 100 points per
+// request, no key), with Open-Elevation as a fallback. Both public services
+// rate-limit (HTTP 429), so this module is deliberately gentle:
+//  - points are sampled coarsely (the underlying data is ~90 m resolution),
+//  - results are cached by location, so re-generating or comparing routes
+//    over the same streets doesn't ask again,
+//  - requests go one at a time through a shared queue,
+//  - a 429 is retried once after a short pause before falling back.
+const OPEN_METEO = 'https://api.open-meteo.com/v1/elevation'
+const OPEN_ELEVATION = 'https://api.open-elevation.com/api/v1/lookup'
+const CHUNK_SIZE = 100
 
-async function fetchElevationChunk(points) {
-  const res = await fetch(ELEVATION_ENDPOINT, {
+const cache = new Map() // "lat,lon" (4 decimals, ~11 m) -> meters
+const keyOf = (p) => `${p.lat.toFixed(4)},${p.lon.toFixed(4)}`
+const pause = (ms) => new Promise((r) => setTimeout(r, ms))
+
+let queue = Promise.resolve()
+function enqueue(task) {
+  const run = queue.then(task, task)
+  queue = run.catch(() => {})
+  return run
+}
+
+async function fromOpenMeteo(points) {
+  const lat = points.map((p) => p.lat.toFixed(5)).join(',')
+  const lon = points.map((p) => p.lon.toFixed(5)).join(',')
+  const res = await fetch(`${OPEN_METEO}?latitude=${lat}&longitude=${lon}`)
+  if (!res.ok) throw Object.assign(new Error(`Elevation service returned ${res.status}`), { status: res.status })
+  const data = await res.json()
+  if (!Array.isArray(data.elevation) || data.elevation.length !== points.length) throw new Error('Unexpected elevation response')
+  return data.elevation
+}
+
+async function fromOpenElevation(points) {
+  const res = await fetch(OPEN_ELEVATION, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ locations: points.map((p) => ({ latitude: p.lat, longitude: p.lon })) }),
   })
-  if (!res.ok) throw new Error(`Elevation service returned ${res.status}`)
+  if (!res.ok) throw Object.assign(new Error(`Elevation service returned ${res.status}`), { status: res.status })
   const data = await res.json()
   return data.results.map((r) => r.elevation)
 }
 
-// Fetches elevation (meters) for a list of {lat, lon} points, in modest
-// batches. Returns an array aligned with the input; entries are `null`
-// where the service couldn't be reached, so callers should tolerate gaps.
-export async function fetchElevations(points) {
-  const results = new Array(points.length).fill(null)
-  for (let i = 0; i < points.length; i += CHUNK_SIZE) {
-    const chunk = points.slice(i, i + CHUNK_SIZE)
+async function fetchChunk(points) {
+  for (const source of [fromOpenMeteo, fromOpenElevation]) {
     try {
-      const elevations = await fetchElevationChunk(chunk)
-      elevations.forEach((e, idx) => {
-        results[i + idx] = e
-      })
-    } catch {
-      // Leave this chunk as null; a partial elevation profile still lets
-      // us report a (slightly conservative) gain figure rather than none.
+      return await source(points)
+    } catch (err) {
+      if (err.status === 429) {
+        await pause(1500)
+        try {
+          return await source(points)
+        } catch {
+          // fall through to the next source
+        }
+      }
     }
   }
-  return results
+  throw new Error('No elevation source available')
+}
+
+// Fetches elevation (meters) for a list of {lat, lon} points. Returns an array
+// aligned with the input; entries are `null` where no service could answer,
+// so callers should tolerate gaps.
+export function fetchElevations(points) {
+  return enqueue(async () => {
+    const results = points.map((p) => (cache.has(keyOf(p)) ? cache.get(keyOf(p)) : null))
+    const missing = []
+    const seen = new Set()
+    points.forEach((p, i) => {
+      const k = keyOf(p)
+      if (results[i] == null && !seen.has(k)) {
+        seen.add(k)
+        missing.push(p)
+      }
+    })
+    for (let i = 0; i < missing.length; i += CHUNK_SIZE) {
+      const chunk = missing.slice(i, i + CHUNK_SIZE)
+      try {
+        const elevations = await fetchChunk(chunk)
+        chunk.forEach((p, idx) => {
+          if (elevations[idx] != null) cache.set(keyOf(p), elevations[idx])
+        })
+      } catch {
+        // Leave this chunk unknown; a partial profile still lets us report
+        // a (slightly conservative) gain figure rather than none.
+      }
+    }
+    return points.map((p) => (cache.has(keyOf(p)) ? cache.get(keyOf(p)) : null))
+  })
 }
 
 // Builds an ordered list of {lat, lon} points along a route, thinned to
 // roughly `intervalMeters` spacing - fine enough to catch real hills,
 // coarse enough to keep the elevation API request small.
-function decimateRoutePoints(graph, edgeKeys, intervalMeters = 25) {
+function decimateRoutePoints(graph, edgeKeys, intervalMeters = 50) {
   const points = []
   let sinceLast = Infinity
   edgeKeys.forEach((key, i) => {

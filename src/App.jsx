@@ -80,6 +80,7 @@ async function pickBestCandidateWithElevation(graph, startNodeId, targetMeters, 
 export default function App() {
   const [address, setAddress] = useState('')
   const [miles, setMiles] = useState('')
+  const [viewRadius, setViewRadius] = useState(null)
   const [traceMs, setTraceMs] = useState(TRACE_MS_QUICK)
   const [trace, setTrace] = useState(null) // streets being traced on the map while loading
   const [minElevation, setMinElevation] = useState('')
@@ -233,6 +234,7 @@ export default function App() {
         picked && picked.label === address
           ? { lat: picked.lat, lon: picked.lon, displayName: picked.label }
           : await geocodeAddress(address)
+      setViewRadius(milesToMeters(targetMiles) * 0.42)
       setStart(location)
 
       setStage(STAGES.FETCHING)
@@ -446,7 +448,7 @@ export default function App() {
         </aside>
 
         <main className="map-pane">
-          <MapView start={start} renderSegments={renderSegments} directionArrows={directionArrows} trace={trace} traceMs={traceMs} />
+          <MapView start={start} renderSegments={renderSegments} directionArrows={directionArrows} trace={trace} traceMs={traceMs} viewRadiusMeters={viewRadius} />
           {loading && (
             <div className={`map-loading-overlay${trace ? ' is-tracing' : ''}`}>
               <div className="map-loading-spinner" aria-hidden="true" />

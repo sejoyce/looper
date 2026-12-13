@@ -1,4 +1,4 @@
-// Mocks the Open-Elevation API (unreachable from this sandbox) to verify
+// Mocks the Open-Meteo elevation API (unreachable from this sandbox) to verify
 // the decimation, batching, and gain/loss calculation logic is correct.
 import { buildGraph, nearestNode, analyzeDeadEnds } from '../src/lib/graph.js'
 import { computeRouteElevation } from '../src/lib/elevation.js'
@@ -42,10 +42,12 @@ const elevationByLatBand = (lat) => {
   return 30
 }
 
-global.fetch = async (url, opts) => {
-  const body = JSON.parse(opts.body)
-  const results = body.locations.map((loc) => ({ elevation: elevationByLatBand(loc.latitude) }))
-  return { ok: true, json: async () => ({ results }) }
+let requests = 0
+global.fetch = async (url) => {
+  requests++
+  const u = new URL(url)
+  const lats = u.searchParams.get('latitude').split(',').map(Number)
+  return { ok: true, json: async () => ({ elevation: lats.map(elevationByLatBand) }) }
 }
 
 const result = await computeRouteElevation(graph, edgeKeys)
@@ -54,6 +56,10 @@ console.log(result.available ? 'OK: elevation reported as available' : 'FAILED: 
 console.log(`Gain: ${(result.gainMeters).toFixed(1)}m (expect ~30m, the single climb)`) 
 console.log(`Loss: ${(result.lossMeters).toFixed(1)}m (expect ~30m, the single descent)`) 
 
-const ok = result.available && Math.abs(result.gainMeters - 30) < 5 && Math.abs(result.lossMeters - 30) < 5
+const before = requests
+await computeRouteElevation(graph, edgeKeys)
+const cachedOk = requests === before
+console.log(cachedOk ? 'OK: repeat route served from cache' : 'FAILED: repeat route re-requested elevation')
+const ok = cachedOk && result.available && Math.abs(result.gainMeters - 30) < 5 && Math.abs(result.lossMeters - 30) < 5
 console.log(ok ? '\nALL ELEVATION CHECKS PASSED' : '\nELEVATION CHECKS FAILED')
 process.exit(ok ? 0 : 1)

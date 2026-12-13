@@ -19,7 +19,7 @@ L.Icon.Default.mergeOptions({
 const TRAIL_COLOR = '#009E73' // bluish green
 const STREET_COLOR = '#0072B2' // blue
 
-export default function MapView({ start, renderSegments, directionArrows, trace, traceMs = 1600 }) {
+export default function MapView({ start, renderSegments, directionArrows, trace, traceMs = 1600, viewRadiusMeters }) {
   const mapRef = useRef(null)
   const containerRef = useRef(null)
   const layerGroupRef = useRef(null)
@@ -92,9 +92,8 @@ export default function MapView({ start, renderSegments, directionArrows, trace,
     if (!map || !trace || trace.length === 0) return
     const group = L.layerGroup().addTo(map)
     const renderer = L.canvas({ padding: 0.1 })
-    const bounds = L.latLngBounds(trace.flatMap((l) => l.pts))
-    if (bounds.isValid()) map.fitBounds(bounds, { padding: [24, 24], animate: false })
-
+    // Deliberately no re-zooming here: the map keeps the zoom chosen when
+    // the address was located, so it doesn't jump around during loading.
     let drawn = 0
     let raf = 0
     const t0 = performance.now()
@@ -126,8 +125,18 @@ export default function MapView({ start, renderSegments, directionArrows, trace,
   // Recenter on the geocoded start point
   useEffect(() => {
     if (!mapRef.current || !start) return
-    mapRef.current.setView([start.lat, start.lon], 15, { animate: false })
-  }, [start])
+    const map = mapRef.current
+    if (viewRadiusMeters) {
+      // Zoom once, centered on the address, to a view big enough to hold a
+      // loop of the requested length (a loop never strays more than half its
+      // length from its start). The map then stays at this zoom through
+      // tracing and route display.
+      const area = L.latLng(start.lat, start.lon).toBounds(viewRadiusMeters * 2)
+      map.fitBounds(area, { animate: false })
+    } else {
+      map.setView([start.lat, start.lon], 15, { animate: false })
+    }
+  }, [start, viewRadiusMeters])
 
   // Draw / redraw the route
   useEffect(() => {
@@ -155,8 +164,13 @@ export default function MapView({ start, renderSegments, directionArrows, trace,
         }).addTo(layerGroup)
         bounds.push(...seg.points)
       }
+      // Only re-fit if part of the route would fall outside the current
+      // view; otherwise leave the zoom and position exactly as they are.
       if (bounds.length > 0) {
-        map.fitBounds(bounds, { padding: [32, 32], animate: false })
+        const routeBounds = L.latLngBounds(bounds)
+        if (!map.getBounds().pad(-0.03).contains(routeBounds)) {
+          map.fitBounds(routeBounds, { padding: [32, 32], animate: false })
+        }
       }
     }
 
