@@ -63,16 +63,70 @@ const RUNNABLE_HIGHWAYS = [
   'steps',
 ]
 
-function buildOverpassQuery(lat, lon, radiusMeters) {
-  const highwayFilter = RUNNABLE_HIGHWAYS.join('|')
+// Unnamed service roads are discarded later anyway (parking aisles,
+// driveways, alleys - see isJunkService in graph.js), so don't download them.
+// In built-up areas they are a large share of the data.
+const NON_SERVICE_HIGHWAYS = RUNNABLE_HIGHWAYS.filter((h) => h !== 'service')
+
+// `area` is either { around: [radius, lat, lon] } or { bbox: [s, w, n, e] }.
+function buildOverpassQuery(area) {
+  const filter = NON_SERVICE_HIGHWAYS.join('|')
+  const where = area.around
+    ? `(around:${Math.round(area.around[0])},${area.around[1]},${area.around[2]})`
+    : `(${area.bbox.map((v) => v.toFixed(6)).join(',')})`
   return `
     [out:json][timeout:30];
     (
-      way["highway"~"^(${highwayFilter})$"]["area"!~"yes"](around:${Math.round(radiusMeters)},${lat},${lon});
+      way["highway"~"^(${filter})$"]["area"!~"yes"]${where};
+      way["highway"="service"]["name"]["area"!~"yes"]${where};
     );
     (._;>;);
     out body;
   `.trim()
+}
+
+// A big area is fetched as several smaller bounding-box requests. Public
+// Overpass servers handle small queries quickly but time out (502 / "query
+// timed out" errors) on large dense ones. Ways that cross a tile edge come
+// back whole from either tile and are de-duplicated when merged.
+const TILE_TARGET_METERS = 5000
+const MAX_TILES_PER_SIDE = 3
+
+export function planAreas(lat, lon, radiusMeters) {
+  if (radiusMeters <= 3500) return [{ around: [radiusMeters, lat, lon] }]
+  const n = Math.min(MAX_TILES_PER_SIDE, Math.ceil((2 * radiusMeters) / TILE_TARGET_METERS))
+  const dLat = radiusMeters / 111320
+  const dLon = radiusMeters / (111320 * Math.cos((lat * Math.PI) / 180))
+  const south = lat - dLat
+  const west = lon - dLon
+  const tiles = []
+  for (let r = 0; r < n; r++) {
+    for (let c = 0; c < n; c++) {
+      tiles.push({
+        bbox: [
+          south + (2 * dLat * r) / n,
+          west + (2 * dLon * c) / n,
+          south + (2 * dLat * (r + 1)) / n,
+          west + (2 * dLon * (c + 1)) / n,
+        ],
+      })
+    }
+  }
+  return tiles
+}
+
+function mergeElements(parts) {
+  const seen = new Set()
+  const elements = []
+  for (const part of parts) {
+    for (const el of part.elements) {
+      const k = `${el.type}${el.id}`
+      if (seen.has(k)) continue
+      seen.add(k)
+      elements.push(el)
+    }
+  }
+  return { elements }
 }
 
 async function queryEndpoint(endpoint, query, signal) {
@@ -87,8 +141,15 @@ async function queryEndpoint(endpoint, query, signal) {
       body: `data=${encodeURIComponent(query)}`,
       signal: timeoutCtl.signal,
     })
+    const text = await res.text()
     if (!res.ok) throw new Error(`Overpass returned ${res.status}`)
-    return await res.json()
+    // Overpass reports query problems (timeouts, out of memory, "too busy")
+    // as an XML/HTML page, sometimes with a 200 status. Surface the reason.
+    if (text.trimStart().startsWith('<')) {
+      const remark = text.match(/<remark>([\s\S]*?)<\/remark>/)?.[1] || text.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim()
+      throw new Error(`server said: ${remark.slice(0, 160)}`)
+    }
+    return JSON.parse(text)
   } finally {
     clearTimeout(timer)
     signal.removeEventListener('abort', onAbort)
@@ -178,18 +239,36 @@ async function doFetchStreetGraph(lat, lon, radiusMeters) {
     return cached
   }
 
-  const query = buildOverpassQuery(lat, lon, radiusMeters)
+  const areas = planAreas(lat, lon, radiusMeters)
+  console.info(`[Looper] downloading street data in ${areas.length} part(s), radius ${Math.round(radiusMeters)} m`)
+  const parts = new Array(areas.length)
+  let next = 0
   let lastError
-  // If every mirror is overloaded, pause briefly and go around once more.
-  for (let pass = 0; pass < 2; pass++) {
-    try {
-      const data = await hedgedPass(query, t0)
-      writeCachedStreets(lat, lon, radiusMeters, data)
-      return data
-    } catch (err) {
-      lastError = err
-      if (pass === 0) await wait(2500)
+  // At most two parts in flight at once, to stay polite to the public servers.
+  async function worker() {
+    while (next < areas.length) {
+      const idx = next++
+      const query = buildOverpassQuery(areas[idx])
+      let ok = false
+      for (let pass = 0; pass < 2 && !ok; pass++) {
+        try {
+          parts[idx] = await hedgedPass(query, t0)
+          ok = true
+        } catch (err) {
+          lastError = err
+          if (pass === 0) await wait(2500)
+        }
+      }
+      if (!ok) throw lastError
     }
+  }
+  try {
+    await Promise.all([worker(), worker()].slice(0, Math.min(2, areas.length)))
+    const data = parts.length === 1 ? parts[0] : mergeElements(parts)
+    writeCachedStreets(lat, lon, radiusMeters, data)
+    return data
+  } catch (err) {
+    lastError = err
   }
   throw new Error(
     `Couldn't fetch street data (${lastError?.message ?? 'unknown error'}). The map data service may be busy - try again in a moment.`
