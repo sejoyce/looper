@@ -108,6 +108,10 @@ export default function App() {
 
   const loading = [STAGES.GEOCODING, STAGES.FETCHING, STAGES.TRACING, STAGES.PLOTTING].includes(stage)
   const hasRoute = !!summary
+  // The button says "Try a different loop" only while the inputs still match
+  // the loop on screen; changing the address, distance or elevation limits
+  // turns it back into "Find my loop" (a brand-new search).
+  const canRegenerate = hasRoute && !!graphRef.current && sameAsLastGenerated(currentElevationPrefs())
 
   function currentElevationPrefs() {
     const minFt = parseFloat(minElevation)
@@ -214,6 +218,8 @@ export default function App() {
     setSummary(null)
     setSegments(null)
     setPolylineRuns(null)
+    setRenderSegments(null) // clear the old route from the map right away
+    setStart(null)
     setDirectionArrows(null)
     setElevation(null)
     setHistory([])
@@ -343,7 +349,7 @@ export default function App() {
   // happen when it's clicked.
   async function handleGenerate() {
     const elevationPrefs = currentElevationPrefs()
-    if (hasRoute && graphRef.current && sameAsLastGenerated(elevationPrefs)) {
+    if (canRegenerate) {
       await runRegenerate()
     } else {
       await runFreshSearch()
@@ -405,7 +411,7 @@ export default function App() {
             setMaxElevation={setMaxElevation}
             onSubmit={handleGenerate}
             loading={loading}
-            hasRoute={hasRoute}
+            hasRoute={canRegenerate}
           />
 
           {error && <p className="status-line status-error">{error}</p>}
