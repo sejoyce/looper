@@ -71,7 +71,7 @@ function buildOverpassQuery(lat, lon, radiusMeters) {
       way["highway"~"^(${highwayFilter})$"]["area"!~"yes"](around:${Math.round(radiusMeters)},${lat},${lon});
     );
     (._;>;);
-    out body qt;
+    out body;
   `.trim()
 }
 
@@ -97,14 +97,77 @@ async function queryEndpoint(endpoint, query, signal) {
 
 // Requests already underway, so a background prefetch and the real request
 // for the same area share one download.
-const inflight = new Map()
+const inflight = [] // { lat, lon, radius, promise }
 
 export function fetchStreetGraph(lat, lon, radiusMeters) {
-  const key = `${cacheKey(lat, lon)}@${Math.round(radiusMeters / 100)}`
-  if (inflight.has(key)) return inflight.get(key)
-  const p = doFetchStreetGraph(lat, lon, radiusMeters).finally(() => inflight.delete(key))
-  inflight.set(key, p)
-  return p
+  // Join a download already underway for this spot if it covers what we need
+  // (and isn't far larger), instead of hitting the public servers again.
+  const existing = inflight.find(
+    (f) =>
+      cacheKey(f.lat, f.lon) === cacheKey(lat, lon) &&
+      f.radius >= radiusMeters &&
+      f.radius <= radiusMeters * 1.6
+  )
+  if (existing) return existing.promise
+  const entry = { lat, lon, radius: radiusMeters }
+  entry.promise = doFetchStreetGraph(lat, lon, radiusMeters).finally(() => {
+    const idx = inflight.indexOf(entry)
+    if (idx >= 0) inflight.splice(idx, 1)
+  })
+  inflight.push(entry)
+  return entry.promise
+}
+
+const wait = (ms) => new Promise((r) => setTimeout(r, ms))
+
+// One pass over the mirrors, "hedged": the first server is asked right away,
+// the next only if the previous has failed or is still silent after
+// HEDGE_DELAY_MS. This keeps a slow server from blocking us without hitting
+// every public server with every request (which gets us rate-limited and
+// causes the 502/429 errors those services return under load).
+const HEDGE_DELAY_MS = 6000
+
+async function hedgedPass(query, t0) {
+  const controller = new AbortController()
+  const attempts = []
+  let failures = 0
+  let lastError
+  return new Promise((resolve, reject) => {
+    let launched = 0
+    let timer = null
+    const launchNext = () => {
+      if (launched >= OVERPASS_ENDPOINTS.length) return
+      const ep = OVERPASS_ENDPOINTS[launched++]
+      attempts.push(ep)
+      queryEndpoint(ep, query, controller.signal)
+        .then((d) => {
+          if (!d || !Array.isArray(d.elements)) throw new Error('Empty Overpass response')
+          console.info(`[Looper] street data from ${new URL(ep).host} in ${Math.round(performance.now() - t0)} ms`)
+          clearTimeout(timer)
+          controller.abort()
+          resolve(d)
+        })
+        .catch((err) => {
+          if (controller.signal.aborted) return
+          lastError = err
+          console.warn(`[Looper] ${new URL(ep).host} failed: ${err.message}`)
+          failures++
+          if (failures >= OVERPASS_ENDPOINTS.length) {
+            reject(lastError)
+          } else {
+            clearTimeout(timer)
+            launchNext() // previous one failed: move to the next mirror now
+            scheduleHedge()
+          }
+        })
+    }
+    const scheduleHedge = () => {
+      clearTimeout(timer)
+      if (launched < OVERPASS_ENDPOINTS.length) timer = setTimeout(() => { launchNext(); scheduleHedge() }, HEDGE_DELAY_MS)
+    }
+    launchNext()
+    scheduleHedge()
+  })
 }
 
 async function doFetchStreetGraph(lat, lon, radiusMeters) {
@@ -115,27 +178,20 @@ async function doFetchStreetGraph(lat, lon, radiusMeters) {
     return cached
   }
 
-  // Race every mirror: a slow or overloaded server no longer holds up the
-  // request, and the losers are cancelled once one succeeds.
   const query = buildOverpassQuery(lat, lon, radiusMeters)
-  const controller = new AbortController()
-  try {
-    const data = await Promise.any(
-      OVERPASS_ENDPOINTS.map((ep) =>
-        queryEndpoint(ep, query, controller.signal).then((d) => {
-          if (!d || !Array.isArray(d.elements)) throw new Error('Empty Overpass response')
-          console.info(`[Looper] street data from ${new URL(ep).host} in ${Math.round(performance.now() - t0)} ms`)
-          return d
-        })
-      )
-    )
-    controller.abort()
-    writeCachedStreets(lat, lon, radiusMeters, data)
-    return data
-  } catch (err) {
-    const first = err?.errors?.[0]
-    throw new Error(
-      `Couldn't fetch street data (${first?.message ?? err?.message ?? 'unknown error'}). The map data service may be busy - try again in a moment.`
-    )
+  let lastError
+  // If every mirror is overloaded, pause briefly and go around once more.
+  for (let pass = 0; pass < 2; pass++) {
+    try {
+      const data = await hedgedPass(query, t0)
+      writeCachedStreets(lat, lon, radiusMeters, data)
+      return data
+    } catch (err) {
+      lastError = err
+      if (pass === 0) await wait(2500)
+    }
   }
+  throw new Error(
+    `Couldn't fetch street data (${lastError?.message ?? 'unknown error'}). The map data service may be busy - try again in a moment.`
+  )
 }

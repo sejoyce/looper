@@ -345,7 +345,7 @@ export default function App() {
     if (!picked || picked.label !== address || !m || m <= 0) return
     prefetchTimerRef.current = setTimeout(() => {
       fetchStreetGraph(picked.lat, picked.lon, radiusForTargetMiles(m)).catch(() => {})
-    }, 700)
+    }, 1500)
     return () => clearTimeout(prefetchTimerRef.current)
   }, [address, miles])
 
@@ -459,9 +459,6 @@ export default function App() {
           <MapView start={start} renderSegments={renderSegments} directionArrows={directionArrows} trace={trace} traceMs={TRACE_MS} />
           {loading && (
             <div className={`map-loading-overlay${trace ? ' is-tracing' : ''}`}>
-              {(stage === STAGES.GEOCODING || stage === STAGES.FETCHING) && (
-                <div className="map-radar" aria-hidden="true"><span /><span /><span /></div>
-              )}
               <div className="map-loading-spinner" aria-hidden="true" />
               <p className="map-loading-text">{STAGE_MESSAGES[stage] || 'Working…'}</p>
             </div>
